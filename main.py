@@ -2,7 +2,9 @@
 
 import csv
 import json
+import logging
 import os
+import re
 import sys
 from html import escape
 from pathlib import Path
@@ -11,6 +13,7 @@ import httpx
 import numpy as np
 import streamlit as st
 from dotenv import load_dotenv
+from streamlit.errors import StreamlitSecretNotFoundError
 
 ROOT = Path(__file__).resolve().parent
 MODEL = "BAAI/bge-base-zh-v1.5"
@@ -21,6 +24,7 @@ PAGE_SIZE = 100
 LOCAL_DATA = ROOT / "merged_qa_768.csv"
 
 STYLE = ROOT / "ui" / "glass.css"
+LOGGER = logging.getLogger(__name__)
 
 
 @st.cache_resource(show_spinner=False)
@@ -94,17 +98,42 @@ def read_local_table(path: str, modified_ns: int) -> tuple[list[dict], np.ndarra
         return prepare_records(list(csv.DictReader(source)))
 
 
+def question_terms(text: str) -> set[str]:
+    terms = set()
+    for token in re.findall(r"[^\W_]+", text.casefold()):
+        terms.update(token[index:index + 2] for index in range(max(1, len(token) - 1)))
+    return terms
+
+
 def search(question: str, url: str, key: str) -> tuple[list[dict], str]:
-    query = encode_question(question)
-    source = "Supabase"
-    try:
-        records, vectors = read_qa_table(url, key)
-    except (httpx.HTTPStatusError, httpx.RequestError):
-        # 遠端資料暫時無法讀取時，使用同版本的本機問答。
+    records = []
+    source = "本機問答 CSV"
+    if url and key:
+        try:
+            records, vectors = read_qa_table(url, key)
+        except httpx.HTTPStatusError as error:
+            LOGGER.warning("Supabase QA request returned HTTP %s", error.response.status_code)
+        except (httpx.RequestError, httpx.InvalidURL, ValueError, KeyError, TypeError) as error:
+            LOGGER.warning("Supabase QA data unavailable (%s)", type(error).__name__)
+        if records:
+            source = "Supabase"
+    if not records:
         records, vectors = read_local_table(str(LOCAL_DATA), LOCAL_DATA.stat().st_mtime_ns)
-        source = "本機問答 CSV（Supabase 暫時無法讀取）"
     if not records:
         return [], source
+
+    try:
+        query = encode_question(question)
+    except (ImportError, OSError, RuntimeError, ValueError, httpx.HTTPError) as error:
+        LOGGER.warning("Embedding model unavailable (%s)", type(error).__name__)
+        terms = question_terms(question)
+        scores = []
+        for record in records:
+            candidate = question_terms(record["question"])
+            overlap = len(terms & candidate)
+            scores.append(2 * overlap / (len(terms) + len(candidate)) if overlap else 0)
+        best = sorted(range(len(records)), key=scores.__getitem__, reverse=True)[:3]
+        return [records[index] for index in best if scores[index] > 0], f"{source}（文字比對）"
 
     # 單位向量的內積即餘弦相似度。同分時保留資料表 ID 順序。
     best = np.argsort(-(vectors @ query), kind="stable")[:3]
@@ -155,6 +184,13 @@ def main() -> None:
     load_dotenv(ROOT / ".env", encoding="utf-8-sig")
     url = os.getenv("SUPABASE_URL", "").strip()
     key = os.getenv("SUPABASE_KEY", "").strip() or os.getenv("SUPABASE_API_KEY", "").strip()
+    if not (url and key):
+        try:
+            url = url or str(st.secrets.get("SUPABASE_URL", "")).strip()
+            key = key or str(st.secrets.get("SUPABASE_KEY", "")).strip()
+            key = key or str(st.secrets.get("SUPABASE_API_KEY", "")).strip()
+        except StreamlitSecretNotFoundError:
+            pass
     configured = bool(url and key)
 
     st.html(STYLE)
@@ -169,15 +205,19 @@ def main() -> None:
         for message in history:
             show_message(message)
 
-    if not configured:
-        st.warning("請先在專案根目錄的 .env 設定 SUPABASE_URL 和 SUPABASE_KEY。")
+    if not configured and LOCAL_DATA.is_file():
+        st.caption("目前使用本機問答 CSV。")
+    elif not configured:
+        st.warning("找不到本機問答 CSV。請在 Streamlit Secrets 或本機 .env 設定 SUPABASE_URL 和 SUPABASE_KEY。")
     show_helper()
     with st.form("qa_form", clear_on_submit=True, border=False):
         question = st.text_area(
             "想查詢的問題", placeholder="例如：舊屋翻修要先檢查哪些地方？", max_chars=500,
             key="qa_question",
         )
-        submitted = st.form_submit_button("送出查詢", type="primary", disabled=not configured)
+        submitted = st.form_submit_button(
+            "送出查詢", type="primary", disabled=not (configured or LOCAL_DATA.is_file()),
+        )
 
     if submitted and not question.strip():
         st.warning("請輸入想查詢的問題。")
@@ -190,10 +230,11 @@ def main() -> None:
             try:
                 with st.spinner("正在搜尋相關問答…"):
                     matches, source = search(question.strip(), url, key)
-                text = matches[0]["answer"] if matches else "問答庫目前沒有資料，請稍後再試。"
-            except (httpx.HTTPError, httpx.InvalidURL, OSError, RuntimeError, ValueError):
+                text = matches[0]["answer"] if matches else "找不到相關問答，請換個說法再試。"
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+                LOGGER.error("QA lookup failed (%s)", type(error).__name__)
                 matches = []
-                text = "目前無法完成查詢，請稍後再試。若問題持續，請檢查模型、網路及 Supabase 設定。"
+                text = "目前無法讀取或搜尋問答資料，請稍後再試。"
             reply = {"role": "assistant", "text": text, "matches": matches, "source": source}
             history.append(reply)
             show_message(reply)
