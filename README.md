@@ -35,9 +35,3 @@ SUPABASE_KEY=your-server-side-key
 若 Supabase 無法讀取資料列，應用程式會使用專案內的向量 CSV，並在答案下方標明來源。若 Supabase 回傳權限不足，請確認金鑰對應的資料庫角色可以 SELECT 該資料表。
 
 此模型僅供教學展示。
-
-## Local data
-
-This repository contains the application code. Provide an authorized copy of
-`merged_qa_768.csv` in the project root to enable the local fallback when
-Supabase cannot be reached.
