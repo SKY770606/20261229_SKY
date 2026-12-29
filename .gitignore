@@ -1,0 +1,22 @@
+# 環境變數與 API 金鑰
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python 虛擬環境
+.venv/
+venv/
+.uv-bootstrap/
+.streamlit-skills-*/
+
+# Python 快取
+__pycache__/
+*.pyc
+
+# Jupyter Notebook 快取
+.ipynb_checkpoints/
+
+# 系統暫存檔
+.DS_Store
+Thumbs.db
